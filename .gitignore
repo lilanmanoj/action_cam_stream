@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment used by build.sh
+.venv/
+
+# PyInstaller build output
+build/
+dist/
+*.spec
+/CamViewer
+
+# Camera data: raw streams, recordings, pictures, packet captures
+*.h264
+*.bin
+*.mp4
+*.jpg
+*.pcap
+*.pcapng
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

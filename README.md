@@ -1,0 +1,174 @@
+# CamViewer
+
+CamViewer is a desktop app for Linux that shows the live video from a cheap
+Wi-Fi action (sport) camera and records it, without the phone app. It
+connects to the camera over its own Wi-Fi network.
+
+## Features
+
+- **Live view** of the camera's video.
+- **Recording while you watch.** Recording does not slow down the live view.
+  When you stop, the recording is converted to MP4 automatically (no
+  re-encoding, so there is no quality loss) and saved as
+  `recording_YYYY-MM-DD_HH-MM-SS.mp4`.
+- **Pictures while you watch** at full resolution, saved as
+  `image_YYYY-MM-DD_HH-MM-SS-mmm.jpg`.
+- **Recordings tab** that lists the saved MP4s, newest first, each with a
+  **Play** button (opens your default video player) and a **Delete** button.
+- **Settings tab** for the camera IP address, the recordings folder, the
+  pictures folder and the video frame rate.
+
+## Requirements
+
+- Linux on x86-64 with a desktop (X11 or Wayland)
+- `ffmpeg`, which CamViewer uses to decode and convert the video
+- A video player for the **Play** button (for example VLC, mpv, Celluloid or
+  Dragon Player)
+- Wi-Fi to connect to the camera
+
+The ready-made `CamViewer` file includes Python and Qt. You need these only to
+run CamViewer from source or to rebuild it:
+
+- Python 3.9 or newer
+- PyQt5 (`python3-pyqt5`)
+- `python3-venv`, needed only by `build.sh`
+
+## Installation
+
+### 1. Install ffmpeg
+
+```bash
+sudo apt install ffmpeg            # Debian / Ubuntu / Mint
+sudo dnf install ffmpeg            # Fedora (with RPM Fusion enabled)
+sudo pacman -S ffmpeg              # Arch / Manjaro
+```
+
+### 2. Get CamViewer
+
+**Option A: use the ready-made executable.** Copy `CamViewer` to any folder
+and make sure it can run:
+
+```bash
+chmod +x CamViewer
+```
+
+**Option B: run from source.**
+
+```bash
+sudo apt install python3-pyqt5
+python3 camviewer.py
+```
+
+**Option C: build the executable yourself.** Use this if the ready-made one
+does not run on your system (see Troubleshooting).
+
+```bash
+sudo apt install python3-venv
+./build.sh                         # writes ./CamViewer
+```
+
+### 3. Optional: add CamViewer to the application menu
+
+```bash
+mkdir -p ~/.local/bin ~/.local/share/applications
+cp CamViewer ~/.local/bin/
+cat > ~/.local/share/applications/camviewer.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=CamViewer
+Comment=Live view and recording for the Wi-Fi action camera
+Exec=$HOME/.local/bin/CamViewer
+Icon=camera-video
+Terminal=false
+Categories=AudioVideo;Video;
+EOF
+```
+
+CamViewer then appears in the application launcher. You can pin it to the
+taskbar or copy the `.desktop` file to the desktop.
+
+## Usage
+
+1. Turn on the camera's Wi-Fi mode and connect the laptop to the camera's
+   Wi-Fi network:
+   ```bash
+   nmcli device wifi connect "CAMERA_SSID" password "PASSWORD"
+   ```
+2. **Close the camera app on your phone.** The camera accepts only one client
+   at a time.
+3. Start CamViewer: double-click `CamViewer`, or run it from a terminal:
+   ```bash
+   ./CamViewer              # open the app
+   ./CamViewer --connect    # open the app and connect straight away
+   ```
+4. The first time, open the **Settings** tab, check the camera IP and the
+   folders, and press **Save Settings**.
+5. In **Live View**, press **Connect**. The picture appears after about a
+   second.
+   - **● Start Recording** / **■ Stop Recording** record the stream. The red
+     `REC` counter shows the length and size. After you stop, wait a moment
+     while the recording is converted to MP4.
+   - **📷 Take Picture** saves the current frame.
+   - **Open Pictures Folder** opens the pictures folder in your file manager.
+6. Open the **Recordings** tab to play or delete recordings. Double-clicking a
+   row also plays it.
+
+If you close the app while recording, the recording is finished and converted
+before the app exits.
+
+### Settings
+
+| Setting | Default | Notes |
+|---|---|---|
+| Camera IP address | `192.168.34.1` | Usually the gateway of the camera's Wi-Fi network. |
+| Recordings folder | `~/Videos/CamViewer` | Where MP4 recordings are saved. The Recordings tab lists this folder. |
+| Pictures folder | `~/Pictures/CamViewer` | Where pictures are saved. |
+| Video frame rate | `30 fps` | The camera's real frame rate, usually 25 or 30. It sets the playback speed of recordings. |
+
+Settings are stored in `~/.config/camviewer/config.json`. Delete that file to
+go back to the defaults.
+
+## Troubleshooting
+
+### Starting the app
+
+| Problem | Fix |
+|---|---|
+| Double-clicking `CamViewer` does nothing, or opens it in a text editor or archive tool | Make it executable: `chmod +x CamViewer`. In Dolphin (KDE), if asked, choose **Execute**. GNOME Files (Nautilus) does not run programs on double-click, so use the menu entry from Installation step 3 or start it from a terminal. |
+| `Permission denied` even after `chmod +x` | The drive is mounted with `noexec` (common for USB sticks and NTFS/exFAT partitions). Copy `CamViewer` to your home folder, e.g. `~/.local/bin/`. |
+| `GLIBC_2.xx not found` or other library errors | The ready-made executable was built on a newer Linux than yours. Build your own with `./build.sh` (Installation option C), or run from source. |
+| `qt.qpa.plugin: Could not load the Qt platform plugin "xcb"` | Install the X11 libraries: `sudo apt install libxcb-xinerama0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxkbcommon-x11-0`. On Wayland you can also try `QT_QPA_PLATFORM=wayland ./CamViewer`. |
+| Window is tiny or blurry on a high-resolution screen | Start with `QT_SCALE_FACTOR=1.5 ./CamViewer` (adjust the number). |
+| "ffmpeg was not found" message | Install ffmpeg (Installation step 1) and restart CamViewer. |
+| `./build.sh` fails with `ensurepip is not available` | `sudo apt install python3-venv`, then delete the `.venv` folder and run `./build.sh` again. |
+
+### Connecting to the camera
+
+| Problem | Fix |
+|---|---|
+| `Could not connect to the camera …: Connection refused` or `timed out` | Check that the laptop is on the camera's Wi-Fi, the camera's Wi-Fi mode is on, and **the phone app is closed**. Turning the camera's Wi-Fi off and on again often helps. |
+| `Network is unreachable` or `No route to host` | The laptop is not on the camera's network. Reconnect to the camera's Wi-Fi. A VPN can also take over the route, so turn it off while using the camera. |
+| Not sure what the camera's IP is | While connected to the camera's Wi-Fi, run `ip route \| grep default`. The address after `via` is the camera. Enter it in **Settings**, save, then press **Connect**. |
+| `No video from the camera for 5 s` | The camera stopped streaming, usually because of weak Wi-Fi, another device connecting, or the camera going to sleep. Move closer and press **Connect** again. |
+| Stuck on "Waiting for the first keyframe" | Wait a few seconds. If nothing appears, press **Disconnect** then **Connect**, and power-cycle the camera's Wi-Fi if needed. |
+| Green or smeared picture for the first second | Normal: the picture is fixed when the first full frame (keyframe) arrives. |
+| Picture freezes or stutters | The Wi-Fi signal is weak or busy. Keep the laptop close to the camera and turn off other devices connected to it. |
+| No internet while using the camera | Expected: the camera's Wi-Fi has no internet. Use Ethernet or a second Wi-Fi adapter if you need both. |
+
+### Recordings and pictures
+
+| Problem | Fix |
+|---|---|
+| Recordings play too fast or too slow | Set **Video frame rate** in Settings to the camera's real frame rate (try 25 and 30). It applies to recordings you stop after saving. |
+| **Play** does nothing | No default video player is set for MP4. Install one (e.g. `sudo apt install vlc`) and set it as default: `xdg-mime default vlc.desktop video/mp4`. |
+| "Could not convert … to MP4" | The raw recording is kept as a `.h264` file in the recordings folder. Convert it by hand: `ffmpeg -fflags +genpts -r 30 -f h264 -i FILE.h264 -c copy FILE.mp4` |
+| A recording or picture fails to save | Check that the folder in Settings exists, is writable, and the disk is not full (`df -h`). |
+| New recordings do not show in the list | Press **Refresh** in the Recordings tab, and check that the recordings folder in Settings is the one you expect. |
+
+## Project files
+
+| File | Purpose |
+|---|---|
+| `camviewer.py` | Application source code |
+| `CamViewer` | Standalone executable, built by `build.sh` |
+| `build.sh` | Builds `CamViewer` with PyInstaller in a local `.venv` |
