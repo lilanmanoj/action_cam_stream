@@ -10,13 +10,19 @@ connects to the camera over its own Wi-Fi network.
 - **Recording while you watch.** Recording does not slow down the live view.
   When you stop, the recording is converted to MP4 automatically (no
   re-encoding, so there is no quality loss) and saved as
-  `recording_YYYY-MM-DD_HH-MM-SS.mp4`.
+  `recording_YYYY-MM-DD_HH-MM-SS.mp4`. While recording, a blinking red
+  `REC` badge with the elapsed time is shown on the picture.
+- **Motion detection recording.** Records automatically while something
+  moves in the picture. After the motion stops it keeps recording for a stop
+  delay you choose (in minutes); new motion during that time restarts the
+  countdown. Each clip is converted to MP4 like a normal recording and saved
+  as `motion_YYYY-MM-DD_HH-MM-SS.mp4`.
 - **Pictures while you watch** at full resolution, saved as
   `image_YYYY-MM-DD_HH-MM-SS-mmm.jpg`.
 - **Recordings tab** that lists the saved MP4s, newest first, each with a
   **Play** button (opens your default video player) and a **Delete** button.
 - **Settings tab** for the camera IP address, the recordings folder, the
-  pictures folder and the video frame rate.
+  pictures folder, the video frame rate and the motion detection options.
 
 ## Requirements
 
@@ -31,6 +37,9 @@ run CamViewer from source or to rebuild it:
 
 - Python 3.9 or newer
 - PyQt5 (`python3-pyqt5`)
+- OpenCV and NumPy (`python3-opencv`), needed only for motion detection
+  recording. Without them the rest of the app works and the **Motion
+  Detection Record** button is greyed out.
 - `python3-venv`, needed only by `build.sh`
 
 ## Installation
@@ -55,7 +64,7 @@ chmod +x CamViewer
 **Option B: run from source.**
 
 ```bash
-sudo apt install python3-pyqt5
+sudo apt install python3-pyqt5 python3-opencv
 python3 camviewer.py
 ```
 
@@ -106,8 +115,19 @@ taskbar or copy the `.desktop` file to the desktop.
 5. In **Live View**, press **Connect**. The picture appears after about a
    second.
    - **● Start Recording** / **■ Stop Recording** record the stream. The red
-     `REC` counter shows the length and size. After you stop, wait a moment
-     while the recording is converted to MP4.
+     `REC` badge on the picture and the counter below it show the length and
+     size. After you stop, wait a moment while the recording is converted to
+     MP4.
+   - **◉ Motion Detection Record** turns on motion detection mode. The
+     picture shows `MOTION DETECTION · Waiting for motion` until something
+     moves, then a recording starts and the `REC` badge shows its length.
+     When the motion stops, the badge counts down the stop delay
+     (`No motion · stops in …`). If something moves again before the
+     countdown ends, the countdown restarts and the same recording continues.
+     When it ends, the clip is converted to MP4 and the app waits for the
+     next motion. Press **■ Stop Recording** (or **◉ Motion Detection
+     Record** again) to end the current clip and leave motion detection
+     mode.
    - **📷 Take Picture** saves the current frame.
    - **Open Pictures Folder** opens the pictures folder in your file manager.
 6. Open the **Recordings** tab to play or delete recordings. Double-clicking a
@@ -124,6 +144,8 @@ before the app exits.
 | Recordings folder | `~/Videos/CamViewer` | Where MP4 recordings are saved. The Recordings tab lists this folder. |
 | Pictures folder | `~/Pictures/CamViewer` | Where pictures are saved. |
 | Video frame rate | `30 fps` | The camera's real frame rate, usually 25 or 30. It sets the playback speed of recordings. |
+| Motion recording stop delay | `1.0 min` | How long motion detection recording keeps recording after the last motion. |
+| Motion sensitivity (changed area) | `0.50 %` | How much of the picture must change to count as motion. Lower is more sensitive. |
 
 Settings are stored in `~/.config/camviewer/config.json`. Delete that file to
 go back to the defaults.
@@ -163,6 +185,9 @@ go back to the defaults.
 | **Play** does nothing | No default video player is set for MP4. Install one (e.g. `sudo apt install vlc`) and set it as default: `xdg-mime default vlc.desktop video/mp4`. |
 | "Could not convert … to MP4" | The raw recording is kept as a `.h264` file in the recordings folder. Convert it by hand: `ffmpeg -fflags +genpts -r 30 -f h264 -i FILE.h264 -c copy FILE.mp4` |
 | A recording or picture fails to save | Check that the folder in Settings exists, is writable, and the disk is not full (`df -h`). |
+| Motion detection records when nothing is moving (noise, flicker, leaves) | Raise **Motion sensitivity** in Settings. While motion detection is on, the line below the picture shows the current `activity` level; set the sensitivity above the level you see when nothing important is moving. |
+| Motion detection misses small or distant movement | Lower **Motion sensitivity** in Settings. |
+| **Motion Detection Record** is greyed out | OpenCV is missing when running from source: `sudo apt install python3-opencv`. |
 | New recordings do not show in the list | Press **Refresh** in the Recordings tab, and check that the recordings folder in Settings is the one you expect. |
 
 ## Project files
