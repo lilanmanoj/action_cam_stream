@@ -20,14 +20,20 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PyQt5.QtCore import QFileSystemWatcher, QObject, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QImage, QPixmap
+from PyQt5.QtCore import QFileSystemWatcher, QObject, QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QImage, QPainter, QPixmap
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QApplication, QFileDialog, QFormLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-    QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPushButton, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem,
+    QTabWidget, QVBoxLayout, QWidget,
 )
+
+try:  # OpenCV is optional: only motion detection recording needs it.
+    import cv2
+    import numpy as np
+except ImportError:
+    cv2 = np = None
 
 APP_NAME = "CamViewer"
 
@@ -44,6 +50,10 @@ DEFAULT_CONFIG = {
     "recordings_dir": str(Path.home() / "Videos" / APP_NAME),
     "snapshots_dir": str(Path.home() / "Pictures" / APP_NAME),
     "framerate": 30,
+    # Motion detection recording: keep recording this long after the last motion.
+    "motion_hold_minutes": 1.0,
+    # Percentage of the picture that must change to count as motion.
+    "motion_area_percent": 0.5,
 }
 
 
@@ -119,6 +129,11 @@ def human_size(n):
 
 def timestamp():
     return datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+
+
+def fmt_duration(secs):
+    secs = max(0, int(secs))
+    return f"{secs // 3600:02d}:{secs // 60 % 60:02d}:{secs % 60:02d}"
 
 
 # -------------------------------------------------------- camera protocol ---
@@ -400,6 +415,81 @@ def convert_to_mp4(ffmpeg, raw_path, mp4_path, framerate):
     return ""
 
 
+# -------------------------------------------------------- motion detection ---
+
+class MotionDetector:
+    """Watches the stream's decoded frames in a background thread.
+
+    Each check compares a small, blurred greyscale copy of the newest frame
+    with a slowly updated background picture. If at least `area_percent` of
+    the picture changed in two checks in a row, it counts as motion and
+    `last_motion` is set to the current time.monotonic().
+    """
+
+    WIDTH = 320          # frames are shrunk to this width before comparing
+    INTERVAL = 0.2       # seconds between checks
+    PIXEL_DELTA = 25     # brightness change (0-255) for a pixel to count as changed
+    BG_RATE = 0.1        # how fast the background picture follows the scene
+    WARMUP = 2.0         # seconds to learn the background before reporting motion
+    HITS_NEEDED = 2      # consecutive checks over the threshold (filters noise)
+
+    def __init__(self, stream, area_percent):
+        self.stream = stream
+        self.area_percent = area_percent
+        self.level = 0.0         # % of the picture that changed in the last check
+        self.last_motion = None  # time.monotonic() of the last detected motion
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="motion", daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    @classmethod
+    def _prepare(cls, img):
+        w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+        ptr = img.constBits()
+        ptr.setsize(h * bpl)
+        rgb = np.frombuffer(ptr, np.uint8).reshape(h, bpl)[:, :w * 3]
+        rgb = np.ascontiguousarray(rgb).reshape(h, w, 3)
+        size = (cls.WIDTH, max(1, round(h * cls.WIDTH / w)))
+        small = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+        return cv2.GaussianBlur(gray, (7, 7), 0)
+
+    def _run(self):
+        background = None
+        hits = 0
+        last_count = -1
+        started = time.monotonic()
+        while not self._stop.wait(self.INTERVAL):
+            count = self.stream.frame_count
+            if count == last_count:
+                continue
+            last_count = count
+            img = self.stream.latest_frame()
+            if img is None or img.isNull():
+                continue
+            try:
+                gray = self._prepare(img)
+            except (ValueError, cv2.error):
+                continue
+            if background is None or background.shape != gray.shape:
+                background = gray.astype(np.float32)
+                continue
+            diff = cv2.absdiff(gray, cv2.convertScaleAbs(background))
+            cv2.accumulateWeighted(gray, background, self.BG_RATE)
+            _, mask = cv2.threshold(diff, self.PIXEL_DELTA, 255, cv2.THRESH_BINARY)
+            self.level = 100.0 * cv2.countNonZero(mask) / mask.size
+            if time.monotonic() - started < self.WARMUP:
+                continue
+            hits = hits + 1 if self.level >= self.area_percent else 0
+            if hits >= self.HITS_NEEDED:
+                self.last_motion = time.monotonic()
+
+
 # -------------------------------------------------------------------- GUI ---
 
 class VideoLabel(QLabel):
@@ -409,7 +499,42 @@ class VideoLabel(QLabel):
         self.setMinimumSize(320, 180)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.setStyleSheet("background:#111; color:#aaa; font-size:16px;")
+        self._overlay = ((), "")
         self.show_message("Not connected.\nJoin the camera's Wi-Fi, close the phone app, then press Connect.")
+
+    def set_overlay(self, lines=(), color="#e74c3c"):
+        """Show status lines (e.g. REC and elapsed time) over the top-left of the picture."""
+        overlay = (tuple(lines), color)
+        if overlay != self._overlay:
+            self._overlay = overlay
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        lines, color = self._overlay
+        pix = self.pixmap()
+        if not lines or pix is None or pix.isNull():
+            return
+        # The pixmap is centred, so place the badge on the picture, not the bars.
+        x = (self.width() - pix.width()) // 2 + 12
+        y = (self.height() - pix.height()) // 2 + 12
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        font = p.font()
+        font.setPixelSize(18)
+        font.setBold(True)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        pad = 8
+        box = QRect(x, y, max(fm.horizontalAdvance(t) for t in lines) + 2 * pad,
+                    fm.height() * len(lines) + 2 * pad)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 160))
+        p.drawRoundedRect(box, 6, 6)
+        p.setPen(QColor(color))
+        for i, text in enumerate(lines):
+            p.drawText(x + pad, y + pad + fm.ascent() + i * fm.height(), text)
+        p.end()
 
     def show_message(self, text):
         self.clear()
@@ -433,6 +558,8 @@ class MainWindow(QMainWindow):
         self.connected = False
         self.rec_started = None
         self.rec_raw_path = None
+        self.motion_mode = False  # motion detection recording is armed
+        self.detector = None      # MotionDetector while motion_mode is on
         self.conversions = []  # running conversion threads
         self._last_frame_count = 0
         self._fps_count = 0
@@ -457,6 +584,7 @@ class MainWindow(QMainWindow):
         self.frame_timer.start()
         self.status_timer = QTimer(self, interval=500, timeout=self.update_status)
         self.status_timer.start()
+        self.motion_timer = QTimer(self, interval=250, timeout=self.update_motion)
 
         self.update_buttons()
         if not self.ffmpeg:
@@ -473,15 +601,26 @@ class MainWindow(QMainWindow):
         self.btn_connect.clicked.connect(self.toggle_connection)
         self.btn_rec_start = QPushButton("● Start Recording")
         self.btn_rec_start.setStyleSheet("QPushButton:enabled{color:#c0392b; font-weight:bold;}")
-        self.btn_rec_start.clicked.connect(self.start_recording)
+        self.btn_rec_start.clicked.connect(lambda: self.start_recording())
+        self.btn_motion = QPushButton("◉ Motion Detection Record")
+        self.btn_motion.setCheckable(True)
+        self.btn_motion.setStyleSheet("QPushButton:enabled{color:#d35400; font-weight:bold;}")
+        self.btn_motion.clicked.connect(self.toggle_motion_mode)
+        if cv2 is None:
+            self.btn_motion.setToolTip(
+                "Needs OpenCV. Install it with:\n  sudo apt install python3-opencv")
+        else:
+            self.btn_motion.setToolTip(
+                "Record automatically while there is motion in the picture.\n"
+                "Recording stops after no motion for the time set in Settings.")
         self.btn_rec_stop = QPushButton("■ Stop Recording")
-        self.btn_rec_stop.clicked.connect(self.stop_recording)
+        self.btn_rec_stop.clicked.connect(self.stop_clicked)
         self.btn_snapshot = QPushButton("📷 Take Picture")
         self.btn_snapshot.clicked.connect(self.take_snapshot)
         btn_pics = QPushButton("Open Pictures Folder")
         btn_pics.clicked.connect(lambda: self._open_dir(self.cfg["snapshots_dir"]))
 
-        for b in (self.btn_connect, self.btn_rec_start, self.btn_rec_stop,
+        for b in (self.btn_connect, self.btn_rec_start, self.btn_motion, self.btn_rec_stop,
                   self.btn_snapshot, btn_pics):
             b.setMinimumHeight(36)
 
@@ -494,6 +633,7 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.btn_connect)
         controls.addSpacing(16)
         controls.addWidget(self.btn_rec_start)
+        controls.addWidget(self.btn_motion)
         controls.addWidget(self.btn_rec_stop)
         controls.addSpacing(16)
         controls.addWidget(self.btn_snapshot)
@@ -544,6 +684,7 @@ class MainWindow(QMainWindow):
         self.update_buttons()
 
     def on_disconnected(self, reason):
+        self.stop_motion_mode()
         if self.stream is not None and self.stream.recording:
             self.stop_recording()
         if self.stream is not None:
@@ -584,31 +725,124 @@ class MainWindow(QMainWindow):
             self.lbl_fps.setText("")
         self._fps_count, self._fps_time = 0, now
 
+        converting = any(t.is_alive() for t in self.conversions)
+        rec_color, idle_color = "#c0392b", "#d35400"
         if self.rec_started is not None and self.stream is not None:
             secs = int(now - self.rec_started)
             dot = "●" if secs % 2 == 0 else "○"
-            self.lbl_rec.setText(f"{dot} REC {secs // 3600:02d}:{secs // 60 % 60:02d}:{secs % 60:02d}"
-                                 f"  ·  {human_size(self.stream.rec_bytes)}")
+            rec = f"{dot} REC {fmt_duration(secs)}"
+            parts = [rec, human_size(self.stream.rec_bytes)]
+            overlay = [rec]
+            if self.motion_mode and self.detector is not None:
+                parts[0] += " (motion)"
+                quiet = self.motion_quiet_seconds(now)
+                if quiet >= 1.5:
+                    left = fmt_duration(self.motion_hold_seconds() - quiet)
+                    parts.append(f"no motion, stops in {left}")
+                    overlay.append(f"No motion · stops in {left}")
+                else:
+                    parts.append("motion")
+                    overlay.append("Motion")
+            self.lbl_rec.setStyleSheet(f"color:{rec_color}; font-weight:bold;")
+            self.lbl_rec.setText("  ·  ".join(parts))
+            self.video.set_overlay(overlay, rec_color)
+        elif self.motion_mode and self.detector is not None:
+            text = (f"◉ MOTION DETECTION · waiting for motion"
+                    f"  ·  activity {self.detector.level:.1f}%")
+            if converting:
+                text += "  ·  converting to MP4 …"
+            self.lbl_rec.setStyleSheet(f"color:{idle_color}; font-weight:bold;")
+            self.lbl_rec.setText(text)
+            self.video.set_overlay(["◉ MOTION DETECTION", "Waiting for motion"], idle_color)
         else:
-            busy = len([t for t in self.conversions if t.is_alive()])
-            self.lbl_rec.setText("Converting to MP4 …" if busy else "")
+            self.lbl_rec.setStyleSheet(f"color:{rec_color}; font-weight:bold;")
+            self.lbl_rec.setText("Converting to MP4 …" if converting else "")
+            self.video.set_overlay()
 
     def update_buttons(self):
         recording = self.rec_started is not None
         self.btn_connect.setText("Disconnect" if self.stream is not None else "Connect")
-        self.btn_rec_start.setEnabled(self.connected and not recording)
-        self.btn_rec_stop.setEnabled(recording)
+        self.btn_rec_start.setEnabled(self.connected and not recording and not self.motion_mode)
+        self.btn_motion.setEnabled(cv2 is not None and (
+            self.motion_mode or (self.connected and not recording)))
+        self.btn_motion.setChecked(self.motion_mode)
+        self.btn_rec_stop.setEnabled(recording or self.motion_mode)
         self.btn_snapshot.setEnabled(self.connected)
 
-    def start_recording(self):
+    def stop_clicked(self):
+        """Stop button: ends the current recording and leaves motion detection mode."""
+        self.stop_motion_mode()
+        if self.rec_started is not None:
+            self.stop_recording()
+
+    # -- motion detection recording --
+
+    def toggle_motion_mode(self):
+        if self.motion_mode:
+            self.stop_clicked()
+        else:
+            self.start_motion_mode()
+
+    def start_motion_mode(self):
+        if cv2 is None or not self.stream or not self.connected or self.rec_started is not None:
+            self.update_buttons()
+            return
+        self.detector = MotionDetector(self.stream, float(self.cfg["motion_area_percent"]))
+        self.detector.start()
+        self.motion_mode = True
+        self.motion_timer.start()
+        self.statusBar().showMessage(
+            "Motion detection on: recording starts when motion is detected.", 8000)
+        self.update_buttons()
+        self.update_status()
+
+    def stop_motion_mode(self):
+        if not self.motion_mode:
+            return
+        self.motion_mode = False
+        self.motion_timer.stop()
+        if self.detector is not None:
+            self.detector.stop()
+            self.detector = None
+        self.statusBar().showMessage("Motion detection off.", 5000)
+        self.update_buttons()
+        self.update_status()
+
+    def motion_hold_seconds(self):
+        return float(self.cfg["motion_hold_minutes"]) * 60
+
+    def motion_quiet_seconds(self, now=None):
+        """Seconds since the detector last saw motion (infinite if never)."""
+        last = self.detector.last_motion if self.detector else None
+        if last is None:
+            return float("inf")
+        return (now or time.monotonic()) - last
+
+    def update_motion(self):
+        """Starts a recording on motion and stops it after the hold time without motion."""
+        if not self.motion_mode or self.detector is None:
+            return
+        quiet = self.motion_quiet_seconds()
+        if self.rec_started is None:
+            if quiet < 1.0:
+                self.start_recording(prefix="motion")
+        elif quiet >= self.motion_hold_seconds():
+            self.stop_recording()
+
+    # -- recording --
+
+    def start_recording(self, prefix="recording"):
         if not self.stream or not self.connected:
             return
         rec_dir = Path(self.cfg["recordings_dir"])
         try:
             rec_dir.mkdir(parents=True, exist_ok=True)
-            raw = rec_dir / f"recording_{timestamp()}.h264"
+            raw = rec_dir / f"{prefix}_{timestamp()}.h264"
             self.stream.start_recording(raw)
         except OSError as e:
+            # Leave motion mode first so its timer does not retry (and stack
+            # message boxes) while this one is open.
+            self.stop_motion_mode()
             QMessageBox.warning(self, APP_NAME, f"Cannot start recording:\n{e}")
             return
         self.rec_raw_path = raw
@@ -801,6 +1035,25 @@ class MainWindow(QMainWindow):
         self.sp_fps.setValue(int(self.cfg["framerate"]))
         self.sp_fps.setSuffix(" fps")
         self.sp_fps.setToolTip("Raw H.264 has no timestamps; set the camera's real frame rate (usually 25 or 30).")
+        self.sp_hold = QDoubleSpinBox()
+        self.sp_hold.setRange(0.1, 600)
+        self.sp_hold.setDecimals(1)
+        self.sp_hold.setSingleStep(0.5)
+        self.sp_hold.setSuffix(" min")
+        self.sp_hold.setValue(float(self.cfg["motion_hold_minutes"]))
+        self.sp_hold.setToolTip(
+            "Motion detection recording keeps recording this long after the last motion.\n"
+            "New motion within this time restarts the countdown.")
+        self.sp_area = QDoubleSpinBox()
+        self.sp_area.setRange(0.01, 50)
+        self.sp_area.setDecimals(2)
+        self.sp_area.setSingleStep(0.1)
+        self.sp_area.setSuffix(" %")
+        self.sp_area.setValue(float(self.cfg["motion_area_percent"]))
+        self.sp_area.setToolTip(
+            "How much of the picture must change to count as motion.\n"
+            "Lower is more sensitive. While motion detection is on, the live view\n"
+            "shows the current activity level to help you choose a value.")
 
         def dir_row(edit):
             btn = QPushButton("Browse …")
@@ -815,6 +1068,8 @@ class MainWindow(QMainWindow):
         form.addRow("Recordings folder:", dir_row(self.ed_rec_dir))
         form.addRow("Pictures folder:", dir_row(self.ed_snap_dir))
         form.addRow("Video frame rate:", self.sp_fps)
+        form.addRow("Motion recording stop delay:", self.sp_hold)
+        form.addRow("Motion sensitivity (changed area):", self.sp_area)
 
         btn_save = QPushButton("Save Settings")
         btn_save.setMinimumHeight(34)
@@ -849,6 +1104,8 @@ class MainWindow(QMainWindow):
         self.ed_rec_dir.setText(DEFAULT_CONFIG["recordings_dir"])
         self.ed_snap_dir.setText(DEFAULT_CONFIG["snapshots_dir"])
         self.sp_fps.setValue(DEFAULT_CONFIG["framerate"])
+        self.sp_hold.setValue(DEFAULT_CONFIG["motion_hold_minutes"])
+        self.sp_area.setValue(DEFAULT_CONFIG["motion_area_percent"])
 
     def save_settings(self):
         ip = self.ed_ip.text().strip()
@@ -863,6 +1120,8 @@ class MainWindow(QMainWindow):
             "recordings_dir": str(Path(self.ed_rec_dir.text().strip()).expanduser()),
             "snapshots_dir": str(Path(self.ed_snap_dir.text().strip()).expanduser()),
             "framerate": self.sp_fps.value(),
+            "motion_hold_minutes": self.sp_hold.value(),
+            "motion_area_percent": self.sp_area.value(),
         }
         if not self.ed_rec_dir.text().strip() or not self.ed_snap_dir.text().strip():
             QMessageBox.warning(self, APP_NAME, "Please choose both folders.")
@@ -883,6 +1142,8 @@ class MainWindow(QMainWindow):
             return
         self.ed_rec_dir.setText(new["recordings_dir"])
         self.ed_snap_dir.setText(new["snapshots_dir"])
+        if self.detector is not None:
+            self.detector.area_percent = new["motion_area_percent"]
         self._watch_recordings_dir()
         self.refresh_recordings()
         msg = "Settings saved."
@@ -893,6 +1154,7 @@ class MainWindow(QMainWindow):
     # ---- shutdown ----
 
     def closeEvent(self, event):
+        self.stop_motion_mode()
         if self.rec_started is not None:
             self.statusBar().showMessage("Finishing recording …")
             QApplication.setOverrideCursor(Qt.WaitCursor)
