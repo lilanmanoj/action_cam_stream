@@ -21,8 +21,9 @@ connects to the camera over its own Wi-Fi network.
   `image_YYYY-MM-DD_HH-MM-SS-mmm.jpg`.
 - **Recordings tab** that lists the saved MP4s, newest first, each with a
   **Play** button (opens your default video player) and a **Delete** button.
-- **Settings tab** for the camera IP address, the recordings folder, the
-  pictures folder, the video frame rate and the motion detection options.
+- **Camera profiles.** Save the settings of each camera (IP address, folders,
+  frame rate, motion detection options) as a named profile and pick the
+  camera from the **Camera** list next to **Connect** before you connect.
 
 ## Requirements
 
@@ -110,9 +111,12 @@ taskbar or copy the `.desktop` file to the desktop.
    ./CamViewer              # open the app
    ./CamViewer --connect    # open the app and connect straight away
    ```
-4. The first time, open the **Settings** tab, check the camera IP and the
-   folders, and press **Save Settings**.
-5. In **Live View**, press **Connect**. The picture appears after about a
+4. The first time, open the **Settings** tab and create a profile for your
+   camera: with **Default** selected, enter a **Camera profile name**, check
+   the camera IP and the folders, and press **Save Settings** (see
+   [Camera profiles](#camera-profiles)).
+5. In **Live View**, choose the camera in the **Camera** list next to
+   **Connect**, then press **Connect**. The picture appears after about a
    second.
    - **● Start Recording** / **■ Stop Recording** record the stream. The red
      `REC` badge on the picture and the counter below it show the length and
@@ -136,10 +140,37 @@ taskbar or copy the `.desktop` file to the desktop.
 If you close the app while recording, the recording is finished and converted
 before the app exits.
 
+### Camera profiles
+
+Each camera's settings are saved as a named profile. The profile that
+**Connect**, recording and pictures use is chosen in the **Camera** list next
+to **Connect** in **Live View**, or in the **Camera profile** list at the top
+of the **Settings** tab. Both lists always show the same profile. The
+settings of the selected profile are shown in the **Profile settings** group
+in the **Settings** tab.
+
+- **Default** is a built-in profile with the default settings. It is always in
+  the list and cannot be changed. When you have no profiles of your own,
+  Default is used.
+- **Create a profile:** select **Default**, enter a **Camera profile name**,
+  change the settings and press **Save Settings**. The new profile is added to
+  the list and selected.
+- **Change a profile:** select it, change the settings (or its name) and press
+  **Save Settings**. If you switch to another profile without saving, CamViewer
+  asks whether to discard the changes.
+- **Restore Defaults** copies the Default settings into the selected profile
+  and saves it. The profile keeps its name, and other profiles do not change.
+  With Default selected, it only undoes changes you have not saved.
+- **Delete Profile** removes the selected profile. Its recordings and pictures
+  are kept.
+- When CamViewer starts, the first profile in the list is selected.
+- You cannot switch or delete profiles while connected. Disconnect first.
+
 ### Settings
 
 | Setting | Default | Notes |
 |---|---|---|
+| Camera profile name | | Must be unique. `Default` is reserved for the built-in profile. |
 | Camera IP address | `192.168.34.1` | Usually the gateway of the camera's Wi-Fi network. |
 | Recordings folder | `~/Videos/CamViewer` | Where MP4 recordings are saved. The Recordings tab lists this folder. |
 | Pictures folder | `~/Pictures/CamViewer` | Where pictures are saved. |
@@ -147,8 +178,12 @@ before the app exits.
 | Motion recording stop delay | `1.0 min` | How long motion detection recording keeps recording after the last motion. |
 | Motion sensitivity (changed area) | `0.50 %` | How much of the picture must change to count as motion. Lower is more sensitive. |
 
-Settings are stored in `~/.config/camviewer/config.json`. Delete that file to
-go back to the defaults.
+Profiles are stored in `~/.config/camviewer/profiles.json`. Delete that file
+to remove all profiles. If you used CamViewer before profiles were added, your
+old settings (`~/.config/camviewer/config.json`) are copied into a profile
+named **My Camera** the first time the new version starts. If
+`profiles.json` cannot be read, it is renamed to `profiles.json.bad` and
+CamViewer starts with only the Default profile.
 
 ## Troubleshooting
 
@@ -170,7 +205,7 @@ go back to the defaults.
 |---|---|
 | `Could not connect to the camera …: Connection refused` or `timed out` | Check that the laptop is on the camera's Wi-Fi, the camera's Wi-Fi mode is on, and **the phone app is closed**. Turning the camera's Wi-Fi off and on again often helps. |
 | `Network is unreachable` or `No route to host` | The laptop is not on the camera's network. Reconnect to the camera's Wi-Fi. A VPN can also take over the route, so turn it off while using the camera. |
-| Not sure what the camera's IP is | While connected to the camera's Wi-Fi, run `ip route \| grep default`. The address after `via` is the camera. Enter it in **Settings**, save, then press **Connect**. |
+| Not sure what the camera's IP is | While connected to the camera's Wi-Fi, run `ip route \| grep default`. The address after `via` is the camera. Enter it in your camera profile in **Settings**, save, then press **Connect**. |
 | `No video from the camera for 5 s` | The camera stopped streaming, usually because of weak Wi-Fi, another device connecting, or the camera going to sleep. Move closer and press **Connect** again. |
 | Stuck on "Waiting for the first keyframe" | Wait a few seconds. If nothing appears, press **Disconnect** then **Connect**, and power-cycle the camera's Wi-Fi if needed. |
 | Green or smeared picture for the first second | Normal: the picture is fixed when the first full frame (keyframe) arrives. |

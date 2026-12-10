@@ -23,8 +23,9 @@ from pathlib import Path
 from PyQt5.QtCore import QFileSystemWatcher, QObject, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPixmap
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QApplication, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QAbstractItemView, QApplication, QComboBox, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMainWindow, QMessageBox,
     QPushButton, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem,
     QTabWidget, QVBoxLayout, QWidget,
 )
@@ -39,11 +40,15 @@ APP_NAME = "CamViewer"
 
 # ---------------------------------------------------------------- config ---
 
-CONFIG_PATH = Path(
-    os.environ.get("CAMVIEWER_CONFIG")
-    or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    / "camviewer" / "config.json"
-)
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "camviewer"
+PROFILES_PATH = Path(os.environ.get("CAMVIEWER_PROFILES") or CONFIG_DIR / "profiles.json")
+# Single-camera settings file used before camera profiles existed; read once
+# to create the first profile.
+LEGACY_CONFIG_PATH = Path(os.environ.get("CAMVIEWER_CONFIG") or CONFIG_DIR / "config.json")
+PROFILES_FILE_VERSION = 1
+
+# The built-in profile. It always uses DEFAULT_CONFIG and cannot be changed.
+DEFAULT_PROFILE_NAME = "Default"
 
 DEFAULT_CONFIG = {
     "camera_ip": "192.168.34.1",
@@ -57,21 +62,82 @@ DEFAULT_CONFIG = {
 }
 
 
-def load_config():
+def clean_settings(data):
+    """Full settings dict: valid known values from `data`, defaults for the rest."""
     cfg = dict(DEFAULT_CONFIG)
-    try:
-        with open(CONFIG_PATH) as f:
-            data = json.load(f)
-        cfg.update({k: v for k, v in data.items() if k in DEFAULT_CONFIG})
-    except (OSError, ValueError):
-        pass
+    if isinstance(data, dict):
+        for key, default in DEFAULT_CONFIG.items():
+            value = data.get(key)
+            if value is None or isinstance(value, (dict, list)):
+                continue
+            try:
+                cfg[key] = type(default)(value)
+            except (TypeError, ValueError):
+                pass
     return cfg
 
 
-def save_config(cfg):
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_PATH, "w") as f:
-        json.dump(cfg, f, indent=2)
+def is_reserved_profile_name(name):
+    return name.strip().casefold() == DEFAULT_PROFILE_NAME.casefold()
+
+
+def save_profiles(profiles):
+    """Write the profiles ([{"name": str, "settings": dict}, ...]) atomically."""
+    PROFILES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PROFILES_PATH.with_name(PROFILES_PATH.name + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump({"version": PROFILES_FILE_VERSION, "profiles": profiles}, f, indent=2)
+    tmp.replace(PROFILES_PATH)
+
+
+def migrate_legacy_config():
+    """Turn changed settings from the old config.json into a first profile."""
+    try:
+        with open(LEGACY_CONFIG_PATH) as f:
+            settings = clean_settings(json.load(f))
+    except (OSError, ValueError):
+        return []
+    if settings == DEFAULT_CONFIG:
+        return []
+    profiles = [{"name": "My Camera", "settings": settings}]
+    try:
+        save_profiles(profiles)
+    except OSError:
+        pass
+    return profiles
+
+
+def load_profiles():
+    """Return (profiles in saved order, error message or "")."""
+    try:
+        with open(PROFILES_PATH) as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not isinstance(data.get("profiles", []), list):
+            raise ValueError("unexpected file layout")
+    except FileNotFoundError:
+        return migrate_legacy_config(), ""
+    except ValueError as e:
+        # Move the unreadable file aside so the next save does not destroy it.
+        bad = PROFILES_PATH.with_name(PROFILES_PATH.name + ".bad")
+        try:
+            PROFILES_PATH.replace(bad)
+            where = f"It was renamed to {bad}."
+        except OSError:
+            where = ""
+        return [], f"The camera profiles file {PROFILES_PATH} could not be read ({e}). {where}"
+    except OSError as e:
+        return [], f"Could not read the camera profiles file {PROFILES_PATH}: {e}"
+
+    profiles, seen = [], set()
+    for entry in data.get("profiles", []):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name or is_reserved_profile_name(name) or name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        profiles.append({"name": name, "settings": clean_settings(entry.get("settings"))})
+    return profiles, ""
 
 
 # ------------------------------------------------------------ subprocess ---
@@ -552,9 +618,14 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.resize(1150, 780)
 
-        self.cfg = load_config()
+        self.profiles, profiles_error = load_profiles()
+        # Index into self.profiles of the selected profile; None = Default.
+        # The first saved profile is selected at startup.
+        self.profile_index = 0 if self.profiles else None
+        self.cfg = self._profile_settings(self.profile_index)
         self.ffmpeg = find_ffmpeg()
         self.stream = None
+        self.stream_profile_name = ""
         self.connected = False
         self.rec_started = None
         self.rec_raw_path = None
@@ -587,6 +658,8 @@ class MainWindow(QMainWindow):
         self.motion_timer = QTimer(self, interval=250, timeout=self.update_motion)
 
         self.update_buttons()
+        if profiles_error:
+            QTimer.singleShot(0, lambda: QMessageBox.warning(self, APP_NAME, profiles_error))
         if not self.ffmpeg:
             QTimer.singleShot(0, lambda: QMessageBox.critical(
                 self, APP_NAME,
@@ -599,6 +672,12 @@ class MainWindow(QMainWindow):
 
         self.btn_connect = QPushButton("Connect")
         self.btn_connect.clicked.connect(self.toggle_connection)
+        # Same list as the Settings tab's; both always show the selected profile.
+        self.cb_live_profile = QComboBox()
+        self.cb_live_profile.setMinimumWidth(180)
+        self.cb_live_profile.setMinimumHeight(36)
+        self.cb_live_profile.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.cb_live_profile.currentIndexChanged.connect(self.on_profile_selected)
         self.btn_rec_start = QPushButton("● Start Recording")
         self.btn_rec_start.setStyleSheet("QPushButton:enabled{color:#c0392b; font-weight:bold;}")
         self.btn_rec_start.clicked.connect(lambda: self.start_recording())
@@ -630,6 +709,8 @@ class MainWindow(QMainWindow):
         self.lbl_fps = QLabel()
 
         controls = QHBoxLayout()
+        controls.addWidget(QLabel("Camera:"))
+        controls.addWidget(self.cb_live_profile)
         controls.addWidget(self.btn_connect)
         controls.addSpacing(16)
         controls.addWidget(self.btn_rec_start)
@@ -669,7 +750,9 @@ class MainWindow(QMainWindow):
         self.stream.signals.connected.connect(self.on_connected)
         self.stream.signals.disconnected.connect(self.on_disconnected)
         self._last_frame_count = 0
-        self.video.show_message(f"Connecting to {self.cfg['camera_ip']} …")
+        self.stream_profile_name = self.profile_name()
+        self.video.show_message(
+            f"Connecting to {self.cfg['camera_ip']} (profile {self.stream_profile_name}) …")
         self.stream.start()
         self.update_buttons()
 
@@ -711,16 +794,19 @@ class MainWindow(QMainWindow):
     def update_status(self):
         now = time.monotonic()
         if self.connected:
-            self.lbl_conn.setText(f"● Connected to {self.stream.ip}" if self.stream else "")
+            self.lbl_conn.setText(
+                f"● Connected to {self.stream.ip} (profile {self.stream_profile_name})"
+                if self.stream else "")
             self.lbl_conn.setStyleSheet("color:#27ae60;")
             fps = self._fps_count / max(now - self._fps_time, 1e-6)
             self.lbl_fps.setText(f"{fps:.0f} fps")
         elif self.stream is not None:
-            self.lbl_conn.setText("Connecting …")
+            self.lbl_conn.setText(f"Connecting (profile {self.stream_profile_name}) …")
             self.lbl_conn.setStyleSheet("color:#e67e22;")
             self.lbl_fps.setText("")
         else:
-            self.lbl_conn.setText(f"○ Not connected (camera {self.cfg['camera_ip']})")
+            self.lbl_conn.setText(f"○ Not connected · profile {self.profile_name()}"
+                                  f" (camera {self.cfg['camera_ip']})")
             self.lbl_conn.setStyleSheet("color:#888;")
             self.lbl_fps.setText("")
         self._fps_count, self._fps_time = 0, now
@@ -768,6 +854,13 @@ class MainWindow(QMainWindow):
         self.btn_motion.setChecked(self.motion_mode)
         self.btn_rec_stop.setEnabled(recording or self.motion_mode)
         self.btn_snapshot.setEnabled(self.connected)
+        # Switching camera while connected would mix two cameras' settings.
+        idle = self.stream is None
+        for combo in self._profile_combos():
+            combo.setEnabled(idle)
+            combo.setToolTip("Camera profile to connect with" if idle
+                             else "Disconnect from the camera to switch profiles.")
+        self.btn_delete_profile.setEnabled(idle and self.profile_index is not None)
 
     def stop_clicked(self):
         """Stop button: ends the current recording and leaves motion detection mode."""
@@ -1026,13 +1119,27 @@ class MainWindow(QMainWindow):
     # ---- settings tab ----
 
     def _build_settings_tab(self):
-        self.ed_ip = QLineEdit(self.cfg["camera_ip"])
+        # Profile selector, outside the group: index 0 is the built-in Default
+        # profile, index i + 1 is self.profiles[i].
+        self.cb_profile = QComboBox()
+        self.cb_profile.setMinimumWidth(280)
+        self.cb_profile.currentIndexChanged.connect(self.on_profile_selected)
+        self.btn_delete_profile = QPushButton("Delete Profile")
+        self.btn_delete_profile.clicked.connect(self.delete_profile)
+        selector = QHBoxLayout()
+        selector.addWidget(QLabel("Camera profile:"))
+        selector.addWidget(self.cb_profile)
+        selector.addWidget(self.btn_delete_profile)
+        selector.addStretch()
+
+        self.ed_name = QLineEdit()
+        self.ed_name.setMaxLength(60)
+        self.ed_ip = QLineEdit()
         self.ed_ip.setPlaceholderText("e.g. 192.168.34.1")
-        self.ed_rec_dir = QLineEdit(self.cfg["recordings_dir"])
-        self.ed_snap_dir = QLineEdit(self.cfg["snapshots_dir"])
+        self.ed_rec_dir = QLineEdit()
+        self.ed_snap_dir = QLineEdit()
         self.sp_fps = QSpinBox()
         self.sp_fps.setRange(1, 120)
-        self.sp_fps.setValue(int(self.cfg["framerate"]))
         self.sp_fps.setSuffix(" fps")
         self.sp_fps.setToolTip("Raw H.264 has no timestamps; set the camera's real frame rate (usually 25 or 30).")
         self.sp_hold = QDoubleSpinBox()
@@ -1040,7 +1147,6 @@ class MainWindow(QMainWindow):
         self.sp_hold.setDecimals(1)
         self.sp_hold.setSingleStep(0.5)
         self.sp_hold.setSuffix(" min")
-        self.sp_hold.setValue(float(self.cfg["motion_hold_minutes"]))
         self.sp_hold.setToolTip(
             "Motion detection recording keeps recording this long after the last motion.\n"
             "New motion within this time restarts the countdown.")
@@ -1049,11 +1155,13 @@ class MainWindow(QMainWindow):
         self.sp_area.setDecimals(2)
         self.sp_area.setSingleStep(0.1)
         self.sp_area.setSuffix(" %")
-        self.sp_area.setValue(float(self.cfg["motion_area_percent"]))
         self.sp_area.setToolTip(
             "How much of the picture must change to count as motion.\n"
             "Lower is more sensitive. While motion detection is on, the live view\n"
             "shows the current activity level to help you choose a value.")
+        self.lbl_profile_hint = QLabel()
+        self.lbl_profile_hint.setWordWrap(True)
+        self.lbl_profile_hint.setStyleSheet("color:#888;")
 
         def dir_row(edit):
             btn = QPushButton("Browse …")
@@ -1063,7 +1171,12 @@ class MainWindow(QMainWindow):
             row.addWidget(btn)
             return row
 
-        form = QFormLayout()
+        group = QGroupBox("Profile settings")
+        form = QFormLayout(group)
+        form.setContentsMargins(12, 16, 12, 12)
+        form.setVerticalSpacing(10)
+        form.addRow(self.lbl_profile_hint)
+        form.addRow("Camera profile name:", self.ed_name)
         form.addRow("Camera IP address:", self.ed_ip)
         form.addRow("Recordings folder:", dir_row(self.ed_rec_dir))
         form.addRow("Pictures folder:", dir_row(self.ed_snap_dir))
@@ -1081,41 +1194,138 @@ class MainWindow(QMainWindow):
         buttons.addWidget(btn_defaults)
         buttons.addStretch()
 
-        note = QLabel(f"Settings are stored in {CONFIG_PATH}")
+        note = QLabel(f"Camera profiles are stored in {PROFILES_PATH}")
         note.setStyleSheet("color:#888;")
+        note.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
         lay = QVBoxLayout()
-        lay.addLayout(form)
-        lay.addSpacing(10)
+        lay.addLayout(selector)
+        lay.addSpacing(8)
+        lay.addWidget(group)
+        lay.addSpacing(4)
         lay.addLayout(buttons)
         lay.addStretch()
         lay.addWidget(note)
         w = QWidget()
         w.setLayout(lay)
+
+        self._fill_profile_combo()
+        self._load_form()
         return w
 
-    def _browse(self, edit):
-        d = QFileDialog.getExistingDirectory(self, "Choose folder", edit.text() or str(Path.home()))
-        if d:
-            edit.setText(d)
+    # -- camera profiles --
 
-    def restore_defaults(self):
-        self.ed_ip.setText(DEFAULT_CONFIG["camera_ip"])
-        self.ed_rec_dir.setText(DEFAULT_CONFIG["recordings_dir"])
-        self.ed_snap_dir.setText(DEFAULT_CONFIG["snapshots_dir"])
-        self.sp_fps.setValue(DEFAULT_CONFIG["framerate"])
-        self.sp_hold.setValue(DEFAULT_CONFIG["motion_hold_minutes"])
-        self.sp_area.setValue(DEFAULT_CONFIG["motion_area_percent"])
+    def _profile_settings(self, index):
+        """Saved settings of a profile (index None = Default), as a new dict."""
+        return dict(DEFAULT_CONFIG if index is None else self.profiles[index]["settings"])
 
-    def save_settings(self):
+    def profile_name(self, index=...):
+        index = self.profile_index if index is ... else index
+        return DEFAULT_PROFILE_NAME if index is None else self.profiles[index]["name"]
+
+    def _profile_combos(self):
+        """The profile lists: Live View (next to Connect) and Settings."""
+        return (self.cb_live_profile, self.cb_profile)
+
+    def _fill_profile_combo(self):
+        names = [DEFAULT_PROFILE_NAME] + [p["name"] for p in self.profiles]
+        for combo in self._profile_combos():
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(names)
+            combo.blockSignals(False)
+        self._show_selected_profile()
+
+    def _show_selected_profile(self):
+        index = 0 if self.profile_index is None else self.profile_index + 1
+        for combo in self._profile_combos():
+            combo.blockSignals(True)
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+
+    def _load_form(self):
+        """Show the selected profile's saved settings in the form."""
+        cfg = self._profile_settings(self.profile_index)
+        is_default = self.profile_index is None
+        self.ed_name.setText("" if is_default else self.profile_name())
+        self.ed_name.setPlaceholderText("Name for a new profile, e.g. Garage cam" if is_default else "")
+        self.ed_ip.setText(cfg["camera_ip"])
+        self.ed_rec_dir.setText(cfg["recordings_dir"])
+        self.ed_snap_dir.setText(cfg["snapshots_dir"])
+        self.sp_fps.setValue(int(cfg["framerate"]))
+        self.sp_hold.setValue(float(cfg["motion_hold_minutes"]))
+        self.sp_area.setValue(float(cfg["motion_area_percent"]))
+        if is_default:
+            self.lbl_profile_hint.setText(
+                "The Default profile cannot be changed. To save a camera, enter a "
+                "profile name, change the settings and press Save Settings: they "
+                "are saved as a new profile.")
+        else:
+            self.lbl_profile_hint.setText(
+                f"Save Settings updates the profile “{self.profile_name()}”.")
+        self._form_snapshot = self._form_state()
+
+    def _form_state(self):
+        return (self.ed_name.text().strip(), self.ed_ip.text().strip(),
+                self.ed_rec_dir.text().strip(), self.ed_snap_dir.text().strip(),
+                self.sp_fps.value(), self.sp_hold.value(), self.sp_area.value())
+
+    def _apply_settings(self, cfg):
+        """Make `cfg` the settings the app uses (connect, recording, pictures)."""
+        self.cfg = cfg
+        if self.detector is not None:
+            self.detector.area_percent = cfg["motion_area_percent"]
+        self._watch_recordings_dir()
+        self.refresh_recordings()
+        self.update_buttons()
+        self.update_status()
+
+    def _select_profile(self, index):
+        self.profile_index = index
+        self._show_selected_profile()
+        self._apply_settings(self._profile_settings(index))
+        self._load_form()
+
+    def on_profile_selected(self, combo_index):
+        index = None if combo_index <= 0 else combo_index - 1
+        if index == self.profile_index:
+            return
+        if self._form_state() != self._form_snapshot:
+            answer = QMessageBox.question(
+                self, APP_NAME,
+                f"The changes to profile “{self.profile_name()}” in the Settings tab "
+                "are not saved.\n\n"
+                "Discard them and switch profile?",
+                QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel)
+            if answer != QMessageBox.Discard:
+                self._show_selected_profile()
+                return
+        self._select_profile(index)
+        self.statusBar().showMessage(f"Camera profile “{self.profile_name()}” selected.", 5000)
+
+    def _store_profiles(self, profiles):
+        """Save the profile list to disk; on success make it current. Returns success."""
+        try:
+            save_profiles(profiles)
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"Could not save the camera profiles:\n{e}")
+            return False
+        self.profiles = profiles
+        return True
+
+    def _read_form_settings(self):
+        """Validated settings from the form, or None (after telling the user why)."""
         ip = self.ed_ip.text().strip()
         try:
             ipaddress.ip_address(ip)
         except ValueError:
             if not re.fullmatch(r"[A-Za-z0-9.-]+", ip):
                 QMessageBox.warning(self, APP_NAME, f"'{ip}' is not a valid IP address or host name.")
-                return
-        new = {
+                return None
+        if not self.ed_rec_dir.text().strip() or not self.ed_snap_dir.text().strip():
+            QMessageBox.warning(self, APP_NAME, "Please choose both folders.")
+            return None
+        cfg = {
             "camera_ip": ip,
             "recordings_dir": str(Path(self.ed_rec_dir.text().strip()).expanduser()),
             "snapshots_dir": str(Path(self.ed_snap_dir.text().strip()).expanduser()),
@@ -1123,33 +1333,104 @@ class MainWindow(QMainWindow):
             "motion_hold_minutes": self.sp_hold.value(),
             "motion_area_percent": self.sp_area.value(),
         }
-        if not self.ed_rec_dir.text().strip() or not self.ed_snap_dir.text().strip():
-            QMessageBox.warning(self, APP_NAME, "Please choose both folders.")
-            return
         for key in ("recordings_dir", "snapshots_dir"):
             try:
-                Path(new[key]).mkdir(parents=True, exist_ok=True)
+                Path(cfg[key]).mkdir(parents=True, exist_ok=True)
             except OSError as e:
-                QMessageBox.warning(self, APP_NAME, f"Cannot use folder {new[key]}:\n{e}")
-                return
-        changed_stream = (new["camera_ip"] != self.cfg["camera_ip"]
-                          or new["framerate"] != self.cfg["framerate"])
-        self.cfg = new
-        try:
-            save_config(self.cfg)
-        except OSError as e:
-            QMessageBox.warning(self, APP_NAME, f"Could not save settings:\n{e}")
+                QMessageBox.warning(self, APP_NAME, f"Cannot use folder {cfg[key]}:\n{e}")
+                return None
+        return cfg
+
+    def _read_form_name(self):
+        """Validated profile name from the form, or None (after telling the user why)."""
+        name = " ".join(self.ed_name.text().split())
+        problem = None
+        if not name:
+            problem = ("Enter a camera profile name to save these settings as a new profile."
+                       if self.profile_index is None else "Enter a camera profile name.")
+        elif is_reserved_profile_name(name):
+            problem = f"“{DEFAULT_PROFILE_NAME}” is the built-in profile. Choose another name."
+        elif any(i != self.profile_index and p["name"].casefold() == name.casefold()
+                 for i, p in enumerate(self.profiles)):
+            problem = f"A profile named “{name}” already exists. Choose another name."
+        if problem:
+            QMessageBox.warning(self, APP_NAME, problem)
+            self.ed_name.setFocus()
+            return None
+        return name
+
+    def save_settings(self):
+        """Save the form as a new profile (Default selected) or update the selected one."""
+        name = self._read_form_name()
+        if name is None:
             return
-        self.ed_rec_dir.setText(new["recordings_dir"])
-        self.ed_snap_dir.setText(new["snapshots_dir"])
-        if self.detector is not None:
-            self.detector.area_percent = new["motion_area_percent"]
-        self._watch_recordings_dir()
-        self.refresh_recordings()
-        msg = "Settings saved."
-        if changed_stream and self.stream is not None:
+        cfg = self._read_form_settings()
+        if cfg is None:
+            return
+        profiles = list(self.profiles)
+        entry = {"name": name, "settings": cfg}
+        created = self.profile_index is None
+        if created:
+            profiles.append(entry)
+            index = len(profiles) - 1
+        else:
+            profiles[self.profile_index] = entry
+            index = self.profile_index
+        if not self._store_profiles(profiles):
+            return
+        self.profile_index = index
+        self._fill_profile_combo()
+        self._apply_settings(dict(cfg))
+        self._load_form()
+        msg = (f"New camera profile “{name}” saved." if created
+               else f"Camera profile “{name}” saved.")
+        stream = self.stream
+        if stream is not None and (stream.ip != cfg["camera_ip"] or stream.framerate != cfg["framerate"]):
             msg += " Reconnect to the camera for the new IP / frame rate to take effect."
         self.statusBar().showMessage(msg, 8000)
+
+    def restore_defaults(self):
+        """Reset the selected profile to the Default profile's settings."""
+        if self.profile_index is None:
+            self._load_form()  # Default itself never changes: just drop the edits.
+            return
+        name = self.profile_name()
+        answer = QMessageBox.question(
+            self, APP_NAME,
+            f"Replace the settings of profile “{name}” with the default settings?\n\n"
+            "The profile keeps its name. This is saved immediately.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        profiles = list(self.profiles)
+        profiles[self.profile_index] = {"name": name, "settings": dict(DEFAULT_CONFIG)}
+        if not self._store_profiles(profiles):
+            return
+        self._select_profile(self.profile_index)
+        self.statusBar().showMessage(f"Default settings restored for profile “{name}”.", 8000)
+
+    def delete_profile(self):
+        if self.profile_index is None:
+            return
+        name = self.profile_name()
+        answer = QMessageBox.question(
+            self, APP_NAME, f"Delete the camera profile “{name}”?\n\n"
+            "Its recordings and pictures are not deleted.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        profiles = [p for i, p in enumerate(self.profiles) if i != self.profile_index]
+        if not self._store_profiles(profiles):
+            return
+        self.profile_index = 0 if profiles else None
+        self._fill_profile_combo()
+        self._select_profile(self.profile_index)
+        self.statusBar().showMessage(f"Camera profile “{name}” deleted.", 5000)
+
+    def _browse(self, edit):
+        d = QFileDialog.getExistingDirectory(self, "Choose folder", edit.text() or str(Path.home()))
+        if d:
+            edit.setText(d)
 
     # ---- shutdown ----
 
